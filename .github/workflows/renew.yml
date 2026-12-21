@@ -1,36 +1,26 @@
 name: Auto-Renew PythonAnywhere
-
 on:
   schedule:
     - cron: "0 4 1,15 * *"
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   renew_and_keepalive:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.ref_name }}
-
-      - name: Setup Python
-        run: |
-          echo "Python version:"
-          python3 --version
-
       - name: Install dependencies
         run: |
-          python3 -m pip install --upgrade pip
-          pip3 install -r requirements.txt
-
+          python3 -m pip install -r requirements.txt playwright
+          python3 -m playwright install --with-deps chromium
       - name: Run renewal script
+        id: renewal
         env:
           PA_USERNAME: ${{ secrets.PA_USERNAME }}
           PA_PASSWORD: ${{ secrets.PA_PASSWORD }}
@@ -56,51 +46,22 @@ jobs:
           ACCOUNT_10_PASSWORD: ${{ secrets.ACCOUNT_10_PASSWORD }}
           ACCOUNT_CREDENTIALS_JSON: ${{ secrets.ACCOUNT_CREDENTIALS_JSON }}
         run: python3 renew_python_anywhere.py
-
-      - name: Keep Alive Workflow (Success)
-        if: success()
+      - name: Send email with screenshots
+        if: always()
+        env:
+          EMAIL_USERNAME: ${{ secrets.EMAIL_USERNAME }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          RENEWAL_OUTCOME: ${{ steps.renewal.outcome }}
+        run: python3 send_renewal_email.py
+      - name: Commit renewal log
+        if: always()
         run: |
+          LOG_FILE=.github/logs/workflow_runs.log
+          if [ ! -f "$LOG_FILE" ]; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          # Create logs directory if it doesn't exist
-          mkdir -p .github/logs
-
-          LOG_FILE=".github/logs/workflow_runs.log"
-          TIMESTAMP=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
-
-          # Commit the log
-          git add $LOG_FILE
-          git commit -m "log: workflow run SUCCESS on $TIMESTAMP"
-          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPOSITORY}.git"
-          git push origin "$REF_NAME"
-
-          echo "✅ Success logged and committed"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPOSITORY: ${{ github.repository }}
-          REF_NAME: ${{ github.ref_name }}
-
-      - name: Keep Alive Workflow (Failure)
-        if: failure()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          # Create logs directory if it doesn't exist
-          mkdir -p .github/logs
-
-          LOG_FILE=".github/logs/workflow_runs.log"
-          TIMESTAMP=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
-
-          # Commit the log
-          git add $LOG_FILE
-          git commit -m "log: workflow run FAILED on $TIMESTAMP"
-          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPOSITORY}.git"
-          git push origin "$REF_NAME"
-
-          echo "❌ Failure logged and committed"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPOSITORY: ${{ github.repository }}
-          REF_NAME: ${{ github.ref_name }}
+          git add "$LOG_FILE"
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "log: renewal workflow run $(date -u +%FT%TZ)"
+          git push origin "$GITHUB_REF_NAME"
