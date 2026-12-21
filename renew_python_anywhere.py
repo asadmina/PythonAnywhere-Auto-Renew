@@ -3,6 +3,8 @@ import json
 import re
 import sys
 import time
+from datetime import datetime
+from pathlib import Path
 from urllib.parse import urljoin
 
 import requests
@@ -180,8 +182,18 @@ def renew_webapps(session, username):
         new_expiry = get_webapp_expiry(
             BeautifulSoup(refreshed.content, "html.parser"), domain
         )
-        details.append(f"Web App: {domain} ({old_expiry} → {new_expiry})")
-        print(f"✅ Renewed web app: {domain} ({old_expiry} → {new_expiry})")
+        try:
+            old_date = datetime.strptime(old_expiry, "%A %d %B %Y")
+            new_date = datetime.strptime(new_expiry, "%A %d %B %Y")
+            if new_date < old_date:
+                raise ValueError("expiry moved backwards")
+            outcome = "EXTENDED" if new_date > old_date else "UNCHANGED (extension not verified)"
+        except ValueError:
+            outcome = "UNVERIFIED expiry"
+            ok = False
+        message = f"Web App: {domain} ({old_expiry} → {new_expiry}) [{outcome}]"
+        details.append(message)
+        print(message)
 
     return ok, details
 
@@ -277,6 +289,30 @@ def renew_scheduled_tasks(session, username):
     return ok, details
 
 
+def capture_dashboard(session, username):
+    from playwright.sync_api import sync_playwright
+    folder = Path("renewal_screenshots")
+    folder.mkdir(exist_ok=True)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(viewport={"width": 1440, "height": 1000})
+            cookies = []
+            for cookie in session.cookies:
+                if cookie.domain.lstrip(".") not in ("pythonanywhere.com", "www.pythonanywhere.com"):
+                    continue
+                cookies.append({"name": cookie.name, "value": cookie.value,
+                                "domain": cookie.domain, "path": cookie.path or "/",
+                                "secure": cookie.secure})
+            context.add_cookies(cookies)
+            page = context.new_page()
+            page.goto(f"{BASE_URL}/user/{username}/webapps/", wait_until="domcontentloaded", timeout=30000)
+            page.get_by_text("Best before date:", exact=True).first.wait_for(timeout=15000)
+            page.screenshot(path=str(folder / f"{re.sub(r'[^a-zA-Z0-9_-]', '_', username)}.png"))
+        finally:
+            browser.close()
+
+
 def renew_account(label, username, password):
     session = requests.Session()
     session.headers.update(
@@ -287,7 +323,13 @@ def renew_account(label, username, password):
             return False, ["Login failed"]
         webapps_ok, webapp_details = renew_webapps(session, username)
         tasks_ok, task_details = renew_scheduled_tasks(session, username)
-        return webapps_ok and tasks_ok, webapp_details + task_details
+        try:
+            capture_dashboard(session, username)
+            screenshot_ok = True
+        except Exception as error:
+            screenshot_ok = False
+            webapp_details.append(f"Dashboard screenshot failed: {type(error).__name__}")
+        return webapps_ok and tasks_ok and screenshot_ok, webapp_details + task_details
     except requests.Timeout:
         return False, ["Request timed out"]
     except requests.RequestException as error:
@@ -328,6 +370,7 @@ def write_log(status, accounts, incomplete, warnings, results):
         lines.append("Renewal details:")
         lines.append("- No complete accounts were configured.")
     lines.extend(["========================================", ""])
+    Path("renewal_report.txt").write_text("\n".join(lines), encoding="utf-8")
     with open(LOG_FILE, "a", encoding="utf-8") as log:
         log.write("\n".join(lines))
 
@@ -350,7 +393,7 @@ def run():
     else:
         status = "SUCCESS"
     write_log(status, accounts, incomplete, warnings, results)
-    return 1 if status == "FAILED" else 0
+    return 0 if status == "SUCCESS" else 1
 
 
 if __name__ == "__main__":
